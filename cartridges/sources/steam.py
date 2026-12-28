@@ -7,7 +7,7 @@ import logging
 import re
 import struct
 from collections import defaultdict
-from collections.abc import Generator, Sequence
+from collections.abc import Container, Generator, Iterable, Sequence
 from contextlib import suppress
 from gettext import gettext as _
 from os import SEEK_CUR
@@ -36,6 +36,10 @@ _RELEVANT_TYPES = "game", "demo", "mod"
 _CAPSULE_NAMES = "library_600x900.jpg", "library_capsule.jpg", "capsule_231x87.jpg"
 _CAPSULE_KEYS = ("library_assets_full", "library_capsule", "image"), ("small_capsule",)
 _APPINFO_MAGIC = b")DV\x07"
+_SHARD_MAGIC = b"*DV\x07"
+_SHARD_HEADER = struct.Struct("<4s10I")
+_SHARD_INDEX_ENTRY = struct.Struct("<4I")
+_SHA1_SIZE = 20
 _VDF_TYPES = {
     b"\x00": lambda fp, table: dict(_load_binary_vdf(fp, table)),
     b"\x01": lambda fp, _: _read_string(fp),
@@ -82,7 +86,7 @@ class _AppInfo(NamedTuple):
     def from_vdf(cls, fp: BinaryIO, key_table: Sequence[str]) -> Self:
         try:
             common = dict(_load_binary_vdf(fp, key_table))["appinfo"]["common"]
-        except (SyntaxError, TypeError, KeyError) as e:
+        except (SyntaxError, TypeError, KeyError, struct.error) as e:
             _logger.debug("Could not read Steam app info: %s", e)
             return cls()
 
@@ -111,42 +115,46 @@ class _AppInfo(NamedTuple):
 
 def get_games() -> Generator[Game]:
     """Installed Steam games."""
-    librarycache = _data_dir() / "appcache" / "librarycache"
-    with (_data_dir() / "appcache" / "appinfo.vdf").open("rb") as fp:
-        appinfo = defaultdict(_AppInfo, _parse_appinfo_vdf(fp))
+    appcache = _data_dir() / "appcache"
+    apps = _installed_apps()
+    appinfo = _read_appinfo(appcache, apps)
 
-    appids = set()
-    for manifest in _manifests():
-        try:
-            name, appid, stateflags, lastplayed = _App.from_manifest(manifest)
-        except ValueError as e:
-            _logger.debug("Skipped Steam manifest %s: %s", manifest, e)
-            continue
-
-        duplicate = appid in appids
-        installed = (
-            int(stateflags) & _MANIFEST_INSTALLED_MASK
-            if stateflags and stateflags.isdigit()
-            else True
-        )
-
-        if duplicate or not installed:
-            continue
-
+    for appid, app in apps.items():
         type_, developer, capsule = appinfo[appid]
         if type_ and (type_.lower() not in _RELEVANT_TYPES):
             continue
 
-        appids.add(appid)
+        lastplayed = app.lastplayed
         yield Game(
             executable=f"{OPEN} steam://rungameid/{appid}",
             game_id=f"{ID}_{appid}",
             source=ID,
             last_played=int(lastplayed) if lastplayed and lastplayed.isdigit() else 0,
-            name=name,
+            name=app.name,
             developer=developer,
-            cover=_find_cover(librarycache / appid, capsule),
+            cover=_find_cover(appcache / "librarycache" / appid, capsule),
         )
+
+
+def _installed_apps() -> dict[str, _App]:
+    """Get the apps with a manifest that says they are installed, by app ID."""
+    apps: dict[str, _App] = {}
+    for manifest in _manifests():
+        try:
+            app = _App.from_manifest(manifest)
+        except ValueError as e:
+            _logger.debug("Skipped Steam manifest %s: %s", manifest, e)
+            continue
+
+        installed = (
+            int(app.stateflags) & _MANIFEST_INSTALLED_MASK
+            if app.stateflags and app.stateflags.isdigit()
+            else True
+        )
+        if installed:
+            apps.setdefault(app.appid, app)
+
+    return apps
 
 
 def _data_dir() -> Path:
@@ -173,6 +181,91 @@ def _manifests() -> Generator[Path]:
         for manifest in folder.glob("appmanifest_*.acf")
         if manifest.is_file()
     )
+
+
+def _read_appinfo(appcache: Path, appids: Iterable[str]) -> defaultdict[str, _AppInfo]:
+    """Read what Steam knows about `appids` from its `appcache` directory.
+
+    Steam clients since late 2026 split the data into shards in `appinfo/`. Older
+    ones have a single `appinfo.vdf`. The games are still worth importing without
+    this data, so a file that cannot be read is logged and never raised.
+    """
+    appinfo: defaultdict[str, _AppInfo] = defaultdict(_AppInfo)
+
+    if (shards := appcache / "appinfo").is_dir():
+        by_shard: defaultdict[int, set[str]] = defaultdict(set)
+        for appid in appids:
+            if appid.isdecimal():
+                by_shard[_shard_index(int(appid))].add(appid)
+
+        for index, wanted in by_shard.items():
+            path = shards / f"appinfo_{index:02x}.vdf"
+            try:
+                with path.open("rb") as fp:
+                    appinfo.update(_parse_appinfo_shard(fp, wanted))
+            except (OSError, SyntaxError, struct.error) as e:
+                _logger.warning("Could not read Steam app info from %s: %r", path, e)
+
+        return appinfo
+
+    path = appcache / "appinfo.vdf"
+    try:
+        with path.open("rb") as fp:
+            appinfo.update(_parse_appinfo_vdf(fp))
+    except (OSError, SyntaxError, struct.error) as e:
+        _logger.warning("Could not read Steam app info from %s: %r", path, e)
+
+    return appinfo
+
+
+def _shard_index(appid: int) -> int:
+    """Get the shard Steam keeps `appid` in: the low byte of its MurmurHash3 mix."""
+    h = appid & 0xFFFFFFFF
+    h ^= h >> 16
+    h = h * 0x85EBCA6B & 0xFFFFFFFF
+    h ^= h >> 13
+    h = h * 0xC2B2AE35 & 0xFFFFFFFF
+    h ^= h >> 16
+    return h & 0xFF
+
+
+def _parse_appinfo_shard(
+    fp: BinaryIO, appids: Container[str]
+) -> Generator[tuple[str, _AppInfo]]:
+    """Read `appids` from a shard: a header, an index, a string table, and the data.
+
+    The format is documented at https://github.com/xPaw/SteamAppInfo.
+    """
+    (
+        magic,
+        _universe,
+        _shard,
+        _shards,
+        app_count,
+        index_size,
+        _strings,
+        table_size,
+        *_,
+    ) = _SHARD_HEADER.unpack(fp.read(_SHARD_HEADER.size))
+    if magic != _SHARD_MAGIC:
+        msg = f"unknown magic number {magic!r}"
+        raise SyntaxError(msg)
+
+    index = fp.read(index_size)
+    table = tuple(
+        string.decode("utf-8", "replace") for string in fp.read(table_size).split(b"\0")
+    )
+    data_start = fp.tell()
+
+    position = 0
+    for _ in range(app_count):
+        appid, offset, _size, summary_size = _SHARD_INDEX_ENTRY.unpack_from(
+            index, position
+        )
+        position += _SHARD_INDEX_ENTRY.size + summary_size
+        if str(appid) in appids:
+            fp.seek(data_start + offset + _SHA1_SIZE)
+            yield str(appid), _AppInfo.from_vdf(fp, table)
 
 
 def _parse_appinfo_vdf(fp: BinaryIO) -> Generator[tuple[str, _AppInfo]]:
