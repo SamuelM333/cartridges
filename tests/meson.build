@@ -10,6 +10,7 @@ test_scripts = [
     'test_saved_library',
     'test_settings',
     'test_silent_failures',
+    'test_steam',
 ]
 
 foreach name : test_scripts
