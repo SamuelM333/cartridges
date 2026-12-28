@@ -42,6 +42,9 @@ class Gamepad(GObject.Object):
         self._device_signals.connect_closure(
             "absolute-axis-event", self._on_analog_axis_event, after=False
         )
+        self._device_signals.connect_closure(
+            "hat-axis-event", self._on_hat_axis_event, after=False
+        )
 
         self.bind_property("device", self._device_signals, "target")
 
@@ -58,6 +61,10 @@ class Gamepad(GObject.Object):
         GLib.timeout_add(REPEAT_DELAY, lambda *_: self._allowed_inputs.add(direction))
 
     def _on_button_press_event(self, _device: Manette.Device, event: Manette.Event):
+        # libmanette reports input even while another window, such as a game, has focus
+        if not self.window.props.is_active:
+            return
+
         _success, button = event.get_button()
         match button:  # Xbox / Nintendo / PlayStation
             case 304:  # A / B / Circle
@@ -86,6 +93,9 @@ class Gamepad(GObject.Object):
                 self._move_horizontally(Gtk.DirectionType.RIGHT)
 
     def _on_analog_axis_event(self, _device: Manette.Device, event: Manette.Event):
+        if not self.window.props.is_active:
+            return
+
         _, axis, value = event.get_absolute()
         if abs(value) < STICK_DEADZONE:
             return
@@ -106,6 +116,26 @@ class Gamepad(GObject.Object):
                 if direction in self._allowed_inputs:
                     self._lock_input(direction)
                     self._move_vertically(direction)
+
+    def _on_hat_axis_event(self, _device: Manette.Device, event: Manette.Event):
+        if not self.window.props.is_active:
+            return
+
+        # Controllers without a mapping in libmanette report the D-pad as a hat,
+        # mapped ones report it as buttons.
+        _success, axis, value = event.get_hat()
+        if not value:
+            return
+
+        match axis:
+            case 16:  # ABS_HAT0X
+                self._move_horizontally(
+                    Gtk.DirectionType.LEFT if value < 0 else Gtk.DirectionType.RIGHT
+                )
+            case 17:  # ABS_HAT0Y
+                self._move_vertically(
+                    Gtk.DirectionType.UP if value < 0 else Gtk.DirectionType.DOWN
+                )
 
     def _on_activate_button_pressed(self):
         if self.window.navigation_view.props.visible_page_tag == "details":

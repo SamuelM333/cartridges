@@ -2,6 +2,7 @@ test_scripts = [
     'test_check_emojis',
     'test_collections',
     'test_desktop',
+    'test_gamepads',
     'test_hidden_games',
     'test_importer',
     'test_logs',
